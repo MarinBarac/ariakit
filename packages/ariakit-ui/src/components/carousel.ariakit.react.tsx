@@ -1,6 +1,10 @@
 import * as ak from "@ariakit/react";
 import { useEvent, useMergeRefs } from "@ariakit/react-utils";
-import { getActiveElement, getWindow } from "@ariakit/utils";
+import {
+  getActiveElement,
+  getFirstTabbableIn,
+  getWindow,
+} from "@ariakit/utils";
 import type { RecipeLike, VariantProps, VariantPropsWithRecipe } from "clava";
 import { splitProps } from "clava";
 import { ChevronLeftIcon, ChevronRightIcon } from "lucide-react";
@@ -297,6 +301,13 @@ function useCarousel({
   // such as a button that stays after the content shrinks, so CSS stops them.
   const [fits, setFits] = useState(false);
   const [rtl, setRtl] = useState(false);
+  // Whether the viewport holds an item that Tab reaches. Firefox makes a
+  // viewport that scrolls a tab stop even then, and Ariakit composites, such as
+  // a tab list, take every item out of the Tab order while the viewport has
+  // focus, so Tab would skip them. The viewport then leaves the Tab order. A
+  // viewport with nothing to reach stays a tab stop, so keyboard users can
+  // still scroll it.
+  const [hasTabbable, setHasTabbable] = useState(false);
   const [internalSelectedId, setInternalSelectedId] =
     useState(defaultSelectedId);
   const selectedId = selectedIdProp ?? internalSelectedId;
@@ -332,6 +343,9 @@ function useCarousel({
     // when they change after the carousel moved, so placing the first slide, or
     // a resize that snaps back to the same slides, stays quiet.
     let shownStatus = "";
+    // Finding a tabbable item reads styles, so it runs again only after the
+    // items or their attributes change, not on every scroll.
+    let tabbableStale = true;
 
     const moveFocusFromEnd = (side: CarouselSide) => {
       const button = getSideButton(viewport, side);
@@ -355,6 +369,10 @@ function useCarousel({
       // than a pixel, which the rounded sizes report as 1px.
       setFits(max <= 1);
       setRtl(isRtl(viewport));
+      if (tabbableStale) {
+        tabbableStale = false;
+        setHasTabbable(!!getFirstTabbableIn(viewport));
+      }
       // Row buttons hide at their end, so a focused one hands focus to the
       // other button first.
       if (kind === "row") {
@@ -430,7 +448,19 @@ function useCarousel({
     // The browser moves focus right after the mousedown, before a timer can
     // run. A drag or a context menu can end the press without a mouseup, so a
     // timer ends it instead.
-    const onMouseDown = () => {
+    const onMouseDown = (event: MouseEvent) => {
+      // A press on the viewport itself, between or after the items, would focus
+      // it, even out of the Tab order, and Tab would then skip the items again.
+      // A press on an item still focuses the item. The tabIndex property reads
+      // -1 for any element without the attribute, so the attribute tells
+      // whether the viewport left the Tab order.
+      if (
+        event.target === viewport &&
+        viewport.getAttribute("tabindex") === "-1"
+      ) {
+        event.preventDefault();
+        return;
+      }
       pressing = true;
       clearTimeout(pressTimer);
       pressTimer = window.setTimeout(() => {
@@ -499,6 +529,8 @@ function useCarousel({
       // A slide that waited for a hidden viewport takes its place here, after
       // layout and before the browser paints the first slide.
       placePendingRef.current?.();
+      // An item that shows or hides can join or leave the Tab order.
+      tabbableStale = true;
       schedule();
     });
     const observeItems = () => {
@@ -514,12 +546,17 @@ function useCarousel({
       if (records.some((record) => record.target === viewport)) {
         observeItems();
       }
+      tabbableStale = true;
       schedule();
     });
     mutationObserver.observe(viewport, {
       childList: true,
       subtree: true,
       characterData: true,
+      attributes: true,
+      // Ariakit composites move tabindex from item to item, and these
+      // attributes take an item in or out of the Tab order.
+      attributeFilter: ["tabindex", "disabled", "hidden", "inert"],
     });
     // A class or style on the viewport, such as a wider $gap, can change the
     // scroll width while no box resizes.
@@ -642,6 +679,7 @@ function useCarousel({
     atEnd,
     fits,
     rtl,
+    hasTabbable,
     selectedId,
     status,
     scrollToward,
@@ -982,6 +1020,8 @@ export function CarouselViewport<
       {previous}
       <ak.Role
         ref={mergedRef}
+        // Set before the rest of the props, so a tabIndex prop still wins.
+        tabIndex={context.state.hasTabbable ? -1 : undefined}
         {...(recipe
           ? styles.jsx(variantProps)
           : carouselViewport.jsx({ $kind: context.kind, ...variantProps }))}
